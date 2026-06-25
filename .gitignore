@@ -1,0 +1,11 @@
+__pycache__/
+data/
+dataset/
+results/
+logs/
+*.log
+*.mdb
+*.pth
+*.pt
+*.ckpt
+.ipynb_checkpoints/

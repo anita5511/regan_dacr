@@ -146,6 +146,10 @@ def train(args, loader, generator, discriminator, g_optim, d_optim, g_ema, devic
     mean_path_length_avg = 0
     loss_dict = {}
 
+    # FIX: track best FID locally so best_ckpt is genuinely the best, and so
+    # fid_record actually grows. (The original referenced a never-updated global.)
+    best_fid = min(fid_record) if len(fid_record) else float("inf")
+
     if args.distributed:
         g_module = generator.module
         d_module = discriminator.module
@@ -162,7 +166,6 @@ def train(args, loader, generator, discriminator, g_optim, d_optim, g_ema, devic
     if args.augment and args.augment_p == 0:
         ada_augment = AdaptiveAugment(args.ada_target, args.ada_length, 8, device)
 
-    flag_g = 0
     for idx in pbar:
         i = idx + args.start_iter
 
@@ -170,48 +173,36 @@ def train(args, loader, generator, discriminator, g_optim, d_optim, g_ema, devic
             print("Done!")
             break
 
+        # ==================================================================
+        # DACR (corrected): the prune/regrow PHASE is the fixed clock `g`,
+        # which GUARANTEES the mechanism engages every cycle. The discriminator
+        # signal r_t only MODULATES the sparsity LEVEL (via controller_step),
+        # it never gates whether pruning happens.
+        # ==================================================================
         if args.regan:
-            # Warm-up phase, do not enable the ReGAN training
             if i < args.warmup_iter + 1:
-                # print('current is warmup training')
-                generator.train_on_sparse = False
+                g_module.train_on_sparse = False
+            else:
+                t = (i - args.warmup_iter - 1) % (2 * args.g)
+                in_sparse = t < args.g
+                boundary = (t == 0) or (t == args.g)
 
-            # Warm-up phase finished, get into Sparse training phase
-            elif i > args.warmup_iter and flag_g < args.g + 1:
-                # print('iteration: %d, current is sparse training' % i)
-                # turn training mode to sparse, update mask
-                generator.turn_training_mode(mode='sparse')
-                # make sure the learning rate of sparse phase is the original one
-                if flag_g == 1:
-                    print('turn learning rate to normal')
-                    for params in g_optim.param_groups:
-                        params['lr'] = args.lr
-                flag_g = flag_g + 1
-
-            # Sparse training phase finished, get into dense training phase
-            elif i > args.warmup_iter and flag_g < 2 * args.g + 1:
-                # print('iteration: %d, current is dense training' % i)
-                # turn training mode to dense
-                generator.turn_training_mode(mode='dense')
-                # make sure the learning rate of Dense phase is 10 times smaller than the original one
-                if flag_g == args.g + 1:
-                    print('turn learning rate to 10 times smaller')
-                    for params in g_optim.param_groups:
-                        params['lr'] = args.lr * 0.1
-                flag_g = flag_g + 1
-
-                # When curren Sparse-Dense pair training finished, get into next pair training
-                if flag_g == 2 * args.g + 1:
-                    print('clean flag')
-                    flag_g = 1
-
-                if i % 50 == 0:
-                    if generator.train_on_sparse:
-                        print('Iter:%d, G_Sparse' % i)
-                        print(g_optim.param_groups[0]['lr'])
+                if boundary:
+                    if in_sparse:
+                        # entering a SPARSE phase: let D-signal nudge k, then prune
+                        g_module.controller_step()
+                        g_module.turn_training_mode(mode='sparse')
+                        for params in g_optim.param_groups:
+                            params['lr'] = args.lr
+                        print('[DACR] iter %d -> SPARSE  k=%.3f  r_t=%.3f (slow=%.3f)'
+                              % (i, g_module.sparsity, g_module.r_fast, g_module.r_slow))
                     else:
-                        print('Iter:%d, G_Dense' % i)
-                        print(g_optim.param_groups[0]['lr'])
+                        # entering a DENSE phase: regrow (masks reset), smaller lr
+                        g_module.turn_training_mode(mode='dense')
+                        for params in g_optim.param_groups:
+                            params['lr'] = args.lr * 0.1
+                        print('[DACR] iter %d -> DENSE   r_t=%.3f (slow=%.3f)'
+                              % (i, g_module.r_fast, g_module.r_slow))
 
         real_img = next(loader)
         real_img = real_img.to(device)
@@ -235,6 +226,11 @@ def train(args, loader, generator, discriminator, g_optim, d_optim, g_ema, devic
 
         fake_pred = discriminator(fake_img)
         real_pred = discriminator(real_img_aug)
+
+        # DACR: update the discriminator-overfitting statistic r_t every iter.
+        if args.regan:
+            g_module.observe(real_pred.detach())
+
         d_loss = d_logistic_loss(real_pred, fake_pred)
 
         loss_dict["d"] = d_loss
@@ -291,9 +287,9 @@ def train(args, loader, generator, discriminator, g_optim, d_optim, g_ema, devic
         g_loss.backward()
 
         if args.regan:
-            if generator.train_on_sparse:
-                generator.apply_masks()
-                for mask_w, ema_w in zip(generator.masks, g_ema.layers):
+            if g_module.train_on_sparse:
+                g_module.apply_masks()
+                for mask_w, ema_w in zip(g_module.masks, g_ema.layers):
                     ema_w.data[mask_w] = 0
 
         g_optim.step()
@@ -317,6 +313,10 @@ def train(args, loader, generator, discriminator, g_optim, d_optim, g_ema, devic
 
             weighted_path_loss.backward()
 
+            # keep pruned weights at zero during sparse phase even through path-reg step
+            if args.regan and g_module.train_on_sparse:
+                g_module.apply_masks()
+
             g_optim.step()
 
             mean_path_length_avg = (
@@ -336,15 +336,21 @@ def train(args, loader, generator, discriminator, g_optim, d_optim, g_ema, devic
         path_loss_val = loss_reduced["path"].mean().item()
 
         if get_rank() == 0:
+            phase = 'sparse' if (args.regan and g_module.train_on_sparse) else 'dense'
             pbar.set_description(
                 (
                     f"d: {d_loss_val:.4f}; g: {g_loss_val:.4f}; r1: {r1_val:.4f}; "
                     f"path: {path_loss_val:.4f}; mean path: {mean_path_length_avg:.4f}; "
-                    f"augment: {ada_aug_p:.4f}"
+                    f"augment: {ada_aug_p:.4f}; phase: {phase}"
                 )
             )
 
         if i % args.eva_iter == 0:
+            # clear previous eval images so a smaller run can't leave stale files behind
+            for f in os.listdir(eva_dir):
+                if f.startswith('f_') and f.endswith('.png'):
+                    os.remove(os.path.join(eva_dir, f))
+
             with torch.no_grad():
                 eva_bs = 50
                 for ii in tqdm(range(args.eva_size // eva_bs), desc='Generating Images'):
@@ -353,30 +359,37 @@ def train(args, loader, generator, discriminator, g_optim, d_optim, g_ema, devic
                     for iii in range(eva_bs):
                         utils.save_image(sample_fid[iii].detach(),
                                          '%s/f_%s.png' % (eva_dir, str(iii + ii * eva_bs)),
-                                         normalize=True, range=(-1, 1))
+                                         normalize=True, value_range=(-1, 1))
 
             print('-------------Eva FID------------')
             fid = fid_score.calculate_fid_given_paths([eva_dir, '../dataset/%s/img' % args.dataset],
                                                       100, device, 2048)
-            if fid <= best_fid:
-                torch.save(
-                    {
-                        "g": g_module.state_dict(),
-                        "d": d_module.state_dict(),
-                        "g_ema": g_ema.state_dict(),
-                        "g_optim": g_optim.state_dict(),
-                        "d_optim": d_optim.state_dict(),
-                        "args": args,
-                        'fid_record': fid_record,
-                        'sample_z': sample_z,
-                        'saved_iter': i
-                    },
-                    '%s/%s.pt' % (ckpt_dir, 'best_ckpt'),
-                )
-                print('Current fid is: %f' % fid)
+            # FIX: always record every eval; track best correctly.
+            fid_record.append(fid)
+            if args.regan:
+                print('iter %d | FID %.4f | best %.4f | phase %s | r_t %.3f | k %.3f'
+                      % (i, fid, min(best_fid, fid),
+                         'sparse' if g_module.train_on_sparse else 'dense',
+                         g_module.r_fast, g_module.sparsity))
             else:
-                fid_record.append(fid)
-                print('Current fid is: %f' % fid)
+                print('iter %d | FID %.4f | best %.4f' % (i, fid, min(best_fid, fid)))
+
+            ckpt_payload = {
+                "g": g_module.state_dict(),
+                "d": d_module.state_dict(),
+                "g_ema": g_ema.state_dict(),
+                "g_optim": g_optim.state_dict(),
+                "d_optim": d_optim.state_dict(),
+                "args": args,
+                'fid_record': fid_record,
+                'sample_z': sample_z,
+                'saved_iter': i,
+            }
+            torch.save(ckpt_payload, '%s/%s.pt' % (ckpt_dir, 'latest_ckpt'))
+            if fid <= best_fid:
+                best_fid = fid
+                torch.save(ckpt_payload, '%s/%s.pt' % (ckpt_dir, 'best_ckpt'))
+                print('** New best FID: %.4f -> saved best_ckpt' % fid)
 
 
 if __name__ == "__main__":
@@ -481,21 +494,49 @@ if __name__ == "__main__":
         "--diffaug", action="store_true", help="apply DiffAug"
     )
     parser.add_argument(
-        "--regan", action="store_true", help="ReGAN training mode or not"
+        "--regan", action="store_true", help="ReGAN/DACR training mode or not"
     )
-    parser.add_argument('--sparsity', type=float, default=0.1)
-    parser.add_argument('--g', type=int, default=10)
+    parser.add_argument('--sparsity', type=float, default=0.1,
+                        help='center/starting sparsity (paper value, e.g. 0.3). NOT tuned.')
+    parser.add_argument('--g', type=int, default=10,
+                        help='prune/regrow cycle length (paper value, e.g. 5000)')
     parser.add_argument('--eva_size', type=int, default=5000)
     parser.add_argument('--eva_iter', type=int, default=1000)
     parser.add_argument('--warmup_iter', type=int, default=100)
 
+    parser.add_argument('--seed', type=int, default=0, help='random seed for reproducibility')   # <-- ADD
+
+
+
+    # ---- DACR knobs: fixed principled defaults, NOT meant to be tuned ----
+    parser.add_argument('--ctrl_beta', type=float, default=0.25,
+                        help='[DACR fixed] sparsity-level adaptation gain')
+    parser.add_argument('--ctrl_band', type=float, default=0.03,
+                        help='[DACR fixed] deadzone on the relative D-signal')
+    parser.add_argument('--k_min', type=float, default=0.05,
+                        help='[DACR fixed] minimum sparsity clamp')
+    parser.add_argument('--k_max', type=float, default=0.40,
+                        help='[DACR fixed] maximum sparsity clamp')
+
     args = parser.parse_args()
+    
+    # ---- set seeds for reproducibility ----
+    import numpy as np
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+    # ---------------------------------------
+
+
 
     args.path = '../dataset/%slmdb' % args.dataset
+
     if args.regan:
-        root_dir = './results/%s_g_%d_s_%.1f' % (args.dataset, args.g, args.sparsity)
+        root_dir = './results/%s_dacr_g_%d_s_%.1f_seed%d' % (args.dataset, args.g, args.sparsity, args.seed)   # <-- add seed
     else:
-        root_dir = './results/%s' % args.dataset
+        root_dir = './results/%s_seed%d' % (args.dataset, args.seed)   # <-- add seed
+
     ckpt_dir = root_dir + '/checkpoint'
     eva_dir = root_dir + '/eva'
 
@@ -549,7 +590,11 @@ if __name__ == "__main__":
     )
 
     if args.regan:
-        generator = Regan_training(generator, args.sparsity)
+        generator = Regan_training(
+            generator, args.sparsity,
+            k_min=args.k_min, k_max=args.k_max,
+            ctrl_beta=args.ctrl_beta, band=args.ctrl_band,
+        )
         g_ema = Regan_training(g_ema, args.sparsity)
 
     if args.ckpt is not None:
@@ -574,8 +619,6 @@ if __name__ == "__main__":
     else:
         fid_record = [99999]
         sample_z = torch.randn(args.n_sample, args.latent, device=device)
-
-    best_fid = min(fid_record)
 
     if args.distributed:
         generator = nn.parallel.DistributedDataParallel(

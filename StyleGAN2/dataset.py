@@ -1,3 +1,34 @@
+'''from torch.utils.data import Dataset as _CIFARBase
+from torchvision import datasets as tv_datasets
+from torchvision import transforms as _cifar_transforms
+
+class CIFAR10Dataset(_CIFARBase):
+    def __init__(self, root, size, train=True, data_ratio=1.0, download=True):
+        self.transform = _cifar_transforms.Compose([
+            _cifar_transforms.Resize(size),
+            _cifar_transforms.RandomHorizontalFlip(),
+            _cifar_transforms.ToTensor(),
+            _cifar_transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True),
+        ])
+        self.base = tv_datasets.CIFAR10(root=root, train=train, download=download)
+        self.length = max(1, int(len(self.base) * float(data_ratio)))
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, index):
+        img, _label = self.base[index % len(self.base)]
+        return self.transform(img)'''
+
+
+
+
+
+
+
+
+
+
 from io import BytesIO
 
 import lmdb
